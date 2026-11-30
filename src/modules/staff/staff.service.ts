@@ -5,6 +5,8 @@ import {
   classes,
   membershipRoles,
   memberships,
+  refreshTokens,
+  auditLog,
   roles,
   sectionTeachers,
   sections,
@@ -406,7 +408,7 @@ export async function createStaff(tenant: TenantContext, _actor: AuthUser, input
 
 export async function updateStaff(
   tenant: TenantContext,
-  _actor: AuthUser,
+  actor: AuthUser,
   id: bigint,
   input: UpdateStaffInput,
 ): Promise<unknown> {
@@ -458,6 +460,112 @@ export async function updateStaff(
 
   try {
     return await db.transaction(async (tx) => {
+      // EMPLOYMENT_ACCESS_GUARD
+      const [locked] = await tx
+        .select()
+        .from(staff)
+        .where(and(
+          eq(staff.id, id),
+          eq(staff.tenantId, tenant.id),
+          isNull(staff.deletedAt),
+        ))
+        .for('update');
+
+      if (!locked) {
+        throw new HttpError(404, 'Staff member not found');
+      }
+
+      if (
+        locked.status !== existing.status ||
+        locked.userId !== existing.userId ||
+        locked.staffType !== existing.staffType
+      ) {
+        throw new HttpError(409, 'Staff record changed. Refresh and try again');
+      }
+
+      const blockedStatuses = ['inactive', 'suspended', 'left'];
+
+      const statusChanged =
+        rest.status !== undefined &&
+        rest.status !== locked.status;
+
+      const blocked = blockedStatuses.includes(
+        rest.status ?? locked.status
+      );
+
+      const wasBlocked = blockedStatuses.includes(locked.status);
+
+      const identityChanged =
+        (rest.userId !== undefined &&
+          rest.userId !== locked.userId) ||
+        (rest.staffType !== undefined &&
+          rest.staffType !== locked.staffType);
+
+      if (
+        (statusChanged || identityChanged) &&
+        !tenant.roles.includes('admin') &&
+        !tenant.roles.includes('owner')
+      ) {
+        throw new HttpError(403, 'Administrator permission required');
+      }
+
+      if ((blocked || wasBlocked) && identityChanged) {
+        throw new HttpError(
+          409,
+          'Cannot change login linkage or staff type while employment is restricted'
+        );
+      }
+
+      if (
+        statusChanged &&
+        blocked &&
+        locked.staffType === 'teaching' &&
+        locked.userId !== null
+      ) {
+        if (locked.userId === actor.id) {
+          throw new HttpError(403, 'You cannot deactivate your own account');
+        }
+
+        const protectedRoles = await tx
+          .select({ code: roles.code })
+          .from(memberships)
+          .innerJoin(
+            membershipRoles,
+            eq(membershipRoles.membershipId, memberships.id)
+          )
+          .innerJoin(
+            roles,
+            eq(roles.id, membershipRoles.roleId)
+          )
+          .where(and(
+            eq(memberships.tenantId, tenant.id),
+            eq(memberships.userId, locked.userId),
+            eq(membershipRoles.tenantId, tenant.id),
+            eq(roles.tenantId, tenant.id),
+            inArray(roles.code, ['admin', 'owner']),
+          ));
+
+        if (protectedRoles.length > 0) {
+          throw new HttpError(403, 'Cannot restrict an administrator or owner account');
+        }
+
+        await tx
+          .update(refreshTokens)
+          .set({
+            revokedAt: new Date(),
+            revokedReason: 'staff_status_changed',
+          })
+          .where(and(
+            eq(refreshTokens.userId, locked.userId),
+            eq(refreshTokens.tenantId, tenant.id),
+            isNull(refreshTokens.revokedAt),
+          ));
+      }
+
+      if (statusChanged) {
+        set.updatedAt = new Date();
+      }
+
       const [row] = await tx
         .update(staff)
         .set(set)
@@ -472,6 +580,19 @@ export async function updateStaff(
             .values(nextAdditional.map((subjectId) => ({ staffId: id, subjectId, tenantId: tenant.id })));
         }
       }
+      // STAFF_STATUS_AUDIT
+      if (statusChanged) {
+        await tx.insert(auditLog).values({
+          tenantId: tenant.id,
+          actorId: actor.id,
+          action: `staff.status.${locked.status}.${row.status}`,
+          entityType: 'staff',
+          entityId: String(row.id),
+        });
+      }
+
+
+
       return withProfile(row, await loadAdditionalSubjects(tenant.id, [id], tx));
     });
   } catch (e) {
@@ -481,10 +602,46 @@ export async function updateStaff(
 }
 
 // Soft delete: the row stays (history, payroll later); it just disappears from every list and lookup.
-export async function removeStaff(tenant: TenantContext, actor: AuthUser, id: bigint): Promise<void> {
-  await loadStaff(tenant.id, id);
-  await db
-    .update(staff)
-    .set({ deletedAt: new Date(), deletedBy: actor.id })
-    .where(and(eq(staff.id, id), eq(staff.tenantId, tenant.id)));
+export async function removeStaff(
+  tenant: TenantContext,
+  actor: AuthUser,
+  id: bigint,
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(staff)
+      .where(and(
+        eq(staff.id, id),
+        eq(staff.tenantId, tenant.id),
+        isNull(staff.deletedAt),
+      ))
+      .for('update');
+
+    if (!existing) {
+      throw new HttpError(404, 'Staff member not found');
+    }
+
+    if (
+      existing.staffType === 'teaching' &&
+      existing.userId !== null
+    ) {
+      throw new HttpError(
+        409,
+        'Teachers with login accounts must be managed through employment status'
+      );
+    }
+
+    await tx
+      .update(staff)
+      .set({
+        deletedAt: new Date(),
+        deletedBy: actor.id,
+      })
+      .where(and(
+        eq(staff.id, id),
+        eq(staff.tenantId, tenant.id),
+        isNull(staff.deletedAt),
+      ));
+  });
 }
