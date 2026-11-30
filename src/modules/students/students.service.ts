@@ -498,24 +498,6 @@ async function loadStudentCore(tenantId: bigint, whereCond: ReturnType<typeof an
       ...getTableColumns(students),
       houseName: studentHouses.name,
       houseColor: studentHouses.color,
-<<<<<<< HEAD
-      classId: classes.id,
-      className: classes.name,
-    })
-    .from(students)
-    .leftJoin(studentHouses, eq(students.studentHouseId, studentHouses.id))
-    .leftJoin(admissions, and(
-      eq(admissions.studentId, students.id),
-      eq(admissions.tenantId, tenant.id),
-      isNull(admissions.deletedAt)
-    ))
-    .leftJoin(classes, and(
-      eq(classes.tenantId, tenant.id),
-      isNull(classes.deletedAt),
-      sql`${classes.id}::text = coalesce(${admissions.classId}::text, "students"."import_data"->'__importContext'->>'classId')`
-    ))
-    .where(and(eq(students.id, id), eq(students.tenantId, tenant.id), isNull(students.deletedAt)))
-=======
       className: classes.name,
       gradeLevel: classes.gradeLevel,
       previousSchool: admissions.previousSchool,
@@ -532,7 +514,6 @@ async function loadStudentCore(tenantId: bigint, whereCond: ReturnType<typeof an
     )
     .leftJoin(classes, eq(classes.id, admissions.classId))
     .where(whereCond)
->>>>>>> 350492975bf6ca49e5f6d2bfe13a36d815bafb6e
     .limit(1);
   return row ?? null;
 }
