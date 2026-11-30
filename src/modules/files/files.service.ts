@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { and, eq, isNull } from 'drizzle-orm';
 import { config } from '../../config';
@@ -9,7 +9,7 @@ import { HttpError } from '../../lib/errors';
 import type { TenantContext } from '../../lib/tenant';
 import type { AuthUser } from '../../middleware/authenticate';
 
-export const FILE_PURPOSES = ['admission_photo', 'student_photo'] as const;
+export const FILE_PURPOSES = ['admission_photo', 'student_photo', 'student_document'] as const;
 export type FilePurpose = (typeof FILE_PURPOSES)[number];
 
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -44,8 +44,24 @@ export async function saveImage(
 ) {
   if (body.length === 0) throw new HttpError(400, 'The image is empty');
   if (body.length > MAX_IMAGE_BYTES) throw new HttpError(413, 'Image is larger than 5 MB');
-  const kind = sniffImage(body);
-  if (!kind) throw new HttpError(400, 'Only JPG, PNG or WebP images are allowed');
+  const isDocument = purpose === 'student_document';
+
+  const isPdf =
+    body.length >= 8 &&
+    /^%PDF-[0-9]\.[0-9]/.test(body.toString('ascii', 0, 8)) &&
+    /%%EOF\s*$/.test(body.subarray(-2048).toString('latin1'));
+
+  const kind = isDocument && isPdf
+    ? { mime: 'application/pdf', ext: 'pdf' }
+    : sniffImage(body);
+  if (!kind) {
+    throw new HttpError(
+      400,
+      isDocument
+        ? 'Only PDF, JPG, PNG or WebP documents are allowed'
+        : 'Only JPG, PNG or WebP images are allowed'
+    );
+  }
 
   const storageKey = `${tenant.id}/${randomUUID()}.${kind.ext}`;
   const absolute = path.join(UPLOAD_ROOT, storageKey);
@@ -63,7 +79,10 @@ export async function saveImage(
       storageKey,
       uploadedBy: actor.id,
     })
-    .returning();
+    .returning().catch(async (error: unknown) => {
+      await unlink(absolute).catch(() => undefined);
+      throw error;
+    });
 
   return {
     id: row.id,

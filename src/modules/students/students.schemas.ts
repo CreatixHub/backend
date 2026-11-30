@@ -210,6 +210,14 @@ export const updateStudentDocumentSchema = z
 
 export const verifyStudentDocumentSchema = z
   .object({
+    expectedFileId: z.string()
+      .regex(/^[1-9]\d{0,18}$/)
+      .refine(
+        value => BigInt(value) <= 9223372036854775807n,
+        'Invalid file ID'
+      )
+      .transform(value => BigInt(value))
+      .optional(),
     verifiedStatus: z.enum(DOCUMENT_VERIFIED_STATUSES),
     remarks: text(500).nullish(),
   })

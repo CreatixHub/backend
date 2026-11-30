@@ -1,4 +1,5 @@
 import express, { Router } from 'express';
+import multer from 'multer';
 import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import { parseId } from '../../lib/bigint';
@@ -21,6 +22,18 @@ const uploadQuerySchema = z
 function requireUploadPermission(req: Request, _res: Response, next: NextFunction): void {
   const tenant = currentTenant(req);
   const { purpose } = uploadQuerySchema.parse(req.query);
+  if (
+    purpose === 'student_document' &&
+    !tenant.roles.some(
+      (role) => role === 'admin' || role === 'owner'
+    )
+  ) {
+    throw new HttpError(
+      403,
+      'Document upload requires administrator access'
+    );
+  }
+
   const allowed =
     purpose === 'admission_photo'
       ? hasPermission(tenant, 'admissions.create') || hasPermission(tenant, 'admissions.edit')
@@ -30,11 +43,11 @@ function requireUploadPermission(req: Request, _res: Response, next: NextFunctio
 }
 
 // The image arrives as the raw request body (Content-Type image/jpeg | image/png | image/webp).
-const rawImage = express.raw({ type: IMAGE_MIME_TYPES, limit: MAX_IMAGE_BYTES });
+const rawImage = express.raw({ type: [...IMAGE_MIME_TYPES, 'application/pdf'], limit: MAX_IMAGE_BYTES });
 function readImageBody(req: Request, res: Response, next: NextFunction): void {
   rawImage(req, res, (err?: unknown) => {
     if ((err as { type?: string } | undefined)?.type === 'entity.too.large') {
-      next(new HttpError(413, 'Image is larger than 5 MB'));
+      next(new HttpError(413, 'File is larger than 5 MB'));
       return;
     }
     next(err);
@@ -42,11 +55,85 @@ function readImageBody(req: Request, res: Response, next: NextFunction): void {
 }
 
 // POST /api/files?purpose=admission_photo&filename=photo.jpg
-filesRouter.post('/', requireUploadPermission, readImageBody, async (req, res) => {
+const multipartUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_IMAGE_BYTES,
+    files: 1,
+    fields: 0,
+    parts: 2,
+    fieldNameSize: 100,
+  },
+}).single('file');
+
+function readUploadBody(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  if (!req.is('multipart/form-data')) {
+    readImageBody(req, res, next);
+    return;
+  }
+
+  const query = uploadQuerySchema.parse(req.query);
+
+  if (query.purpose !== 'student_document') {
+    next(new HttpError(
+      400,
+      'Multipart upload is only supported for student documents'
+    ));
+    return;
+  }
+
+  multipartUpload(req, res, (err: unknown) => {
+    if (err instanceof multer.MulterError) {
+      next(new HttpError(
+        err.code === 'LIMIT_FILE_SIZE' ? 413 : 400,
+        err.code === 'LIMIT_FILE_SIZE'
+          ? 'File is larger than 5 MB'
+          : 'Invalid multipart file upload'
+      ));
+      return;
+    }
+
+    if (err) {
+      next(new HttpError(400, 'Unable to process uploaded file'));
+      return;
+    }
+
+    if (!req.file || !Buffer.isBuffer(req.file.buffer)) {
+      next(new HttpError(400, 'No document file received'));
+      return;
+    }
+
+    if (!['application/pdf', 'image/jpeg', 'image/png'].includes(
+      req.file.mimetype
+    )) {
+      next(new HttpError(400, 'Only PDF, JPG and PNG files are allowed'));
+      return;
+    }
+
+    req.body = req.file.buffer;
+    next();
+  });
+}
+
+filesRouter.post('/', requireUploadPermission, readUploadBody, async (req, res) => {
   const query = uploadQuerySchema.parse(req.query);
   if (!Buffer.isBuffer(req.body)) {
-    throw new HttpError(400, 'Send the image as the request body with Content-Type image/jpeg, image/png or image/webp');
+    throw new HttpError(400, 'Send the file as a raw PDF, JPEG, PNG or WebP request body');
   }
+  if (
+    query.purpose !== 'student_document' &&
+    req.is('application/pdf')
+  ) {
+    throw new HttpError(
+      400,
+      'PDF files are not allowed for photos'
+    );
+  }
+
   created(res, await saveImage(currentTenant(req), currentUser(req), query.purpose, query.filename, req.body));
 });
 
@@ -57,7 +144,21 @@ filesRouter.get('/:id/content', async (req, res, next) => {
   if (!canView) throw new HttpError(403, 'You do not have permission to do this');
 
   const { row, absolute } = await locateFile(tenant, parseId(req.params.id));
-  res.setHeader('Cache-Control', 'private, max-age=3600');
+  if (row.purpose === 'student_document') {
+    const isAdmin = tenant.roles.some(
+      (role) => role === 'admin' || role === 'owner'
+    );
+
+    if (!isAdmin || !hasPermission(tenant, 'students.view')) {
+      throw new HttpError(403, 'You do not have permission to view this document');
+    }
+
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', 'attachment');
+  } else {
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+  }
   res.type(row.mimeType);
   res.sendFile(absolute, (err) => {
     if (err && !res.headersSent) next(new HttpError(404, 'File not found'));

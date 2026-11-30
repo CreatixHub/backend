@@ -64,11 +64,30 @@ const fixed2 = (n: number | null | undefined): string | null | undefined => (n =
 
 async function assertStaffInTenant(tenantId: bigint, staffId: bigint) {
   const [row] = await db
-    .select({ id: staff.id })
+    .select({
+      id: staff.id,
+      status: staff.status,
+      staffType: staff.staffType,
+    })
     .from(staff)
     .where(and(eq(staff.id, staffId), eq(staff.tenantId, tenantId), isNull(staff.deletedAt)))
     .limit(1);
-  if (!row) throw new HttpError(400, 'Staff member not found in this school');
+
+  if (!row) {
+    throw new HttpError(400, 'Staff member not found in this school');
+  }
+
+  // TEACHER_ATTENDANCE_STATUS_GUARD
+  if (
+    row.staffType === 'teaching' &&
+    ['inactive', 'suspended', 'left'].includes(row.status)
+  ) {
+    throw new HttpError(
+      409,
+      'Attendance cannot be marked for a teacher with restricted employment status'
+    );
+  }
+
   return row;
 }
 
