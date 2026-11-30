@@ -1,9 +1,11 @@
+import { locateFile } from '../files/files.service';
 import { and, asc, count, desc, eq, getTableColumns, gte, ilike, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm';
 import { db } from '../../db';
 import {
   admissions,
   classes,
   classrooms,
+  files,
   guardians,
   memberships,
   sections,
@@ -470,8 +472,16 @@ export async function listStudents(tenant: TenantContext, actor: AuthUser, q: Li
       .from(students)
       .leftJoin(studentHouses, eq(students.studentHouseId, studentHouses.id))
       .leftJoin(guardians, eq(students.primaryGuardianId, guardians.id))
-      .leftJoin(admissions, and(eq(admissions.studentId, students.id), isNull(admissions.deletedAt)))
-      .leftJoin(classes, eq(classes.id, admissions.classId))
+      .leftJoin(admissions, and(
+        eq(admissions.studentId, students.id),
+        eq(admissions.tenantId, tenant.id),
+        isNull(admissions.deletedAt)
+      ))
+      .leftJoin(classes, and(
+        eq(classes.tenantId, tenant.id),
+        isNull(classes.deletedAt),
+        sql`${classes.id}::text = coalesce(${admissions.classId}::text, "students"."import_data"->'__importContext'->>'classId')`
+      ))
       .where(where)
       .orderBy(asc(students.admissionNo), asc(students.id))
       .offset((q.page - 1) * q.limit)
@@ -491,9 +501,21 @@ export async function getStudent(tenant: TenantContext, actor: AuthUser, id: big
       ...getTableColumns(students),
       houseName: studentHouses.name,
       houseColor: studentHouses.color,
+      classId: classes.id,
+      className: classes.name,
     })
     .from(students)
     .leftJoin(studentHouses, eq(students.studentHouseId, studentHouses.id))
+    .leftJoin(admissions, and(
+      eq(admissions.studentId, students.id),
+      eq(admissions.tenantId, tenant.id),
+      isNull(admissions.deletedAt)
+    ))
+    .leftJoin(classes, and(
+      eq(classes.tenantId, tenant.id),
+      isNull(classes.deletedAt),
+      sql`${classes.id}::text = coalesce(${admissions.classId}::text, "students"."import_data"->'__importContext'->>'classId')`
+    ))
     .where(and(eq(students.id, id), eq(students.tenantId, tenant.id), isNull(students.deletedAt)))
     .limit(1);
   if (!row) throw new HttpError(404, 'Student not found');
@@ -1048,34 +1070,130 @@ export async function listStudentDocuments(tenant: TenantContext, actor: AuthUse
   return rows.map(toRow);
 }
 
+async function lockStudentDocumentFile(
+  tx: Tx,
+  tenant: TenantContext,
+  fileId: bigint,
+) {
+  const [file] = await tx
+    .select()
+    .from(files)
+    .where(and(
+      eq(files.id, fileId),
+      eq(files.tenantId, tenant.id),
+      isNull(files.deletedAt),
+    ))
+    .for('update');
+
+  if (!file) {
+    throw new HttpError(404, 'File not found');
+  }
+
+  if (file.purpose !== 'student_document') {
+    throw new HttpError(400, 'Invalid student document file purpose');
+  }
+
+  return file;
+}
+
+function assertDocumentAdministrator(tenant: TenantContext) {
+  if (!tenant.roles.some(
+    (role) => role === 'admin' || role === 'owner'
+  )) {
+    throw new HttpError(
+      403,
+      'Only administrators can associate student documents',
+    );
+  }
+}
+
 export async function addStudentDocument(
   tenant: TenantContext,
   _actor: AuthUser,
   studentId: bigint,
   input: CreateStudentDocumentInput,
 ) {
-  await loadStudent(tenant.id, studentId);
-  if (input.issuedOn && input.expiresOn && input.expiresOn < input.issuedOn) {
-    throw new HttpError(400, 'Validation failed', [{ field: 'expiresOn', message: 'Cannot be before issuedOn' }]);
+  assertDocumentAdministrator(tenant);
+
+  if (
+    input.issuedOn &&
+    input.expiresOn &&
+    input.expiresOn < input.issuedOn
+  ) {
+    throw new HttpError(400, 'Validation failed', [
+      {
+        field: 'expiresOn',
+        message: 'Cannot be before issuedOn',
+      },
+    ]);
   }
 
+  await locateFile(tenant, input.fileId);
+
   try {
-    const [row] = await db
-      .insert(studentDocuments)
-      .values({
-        tenantId: tenant.id,
-        studentId,
-        documentType: input.documentType,
-        fileId: input.fileId,
-        documentNo: input.documentNo ?? null,
-        issuedOn: input.issuedOn ?? null,
-        expiresOn: input.expiresOn ?? null,
-        remarks: input.remarks ?? null,
-      })
-      .returning();
-    return toRow(row);
+    return await db.transaction(async (tx) => {
+      await loadStudent(tenant.id, studentId, tx);
+
+      await lockStudentDocumentFile(
+        tx,
+        tenant,
+        input.fileId,
+      );
+
+      const existing = await tx
+        .select()
+        .from(studentDocuments)
+        .where(and(
+          eq(studentDocuments.tenantId, tenant.id),
+          eq(studentDocuments.fileId, input.fileId),
+        ));
+
+      if (existing.length > 0) {
+        const doc = existing[0];
+
+        if (
+          existing.length === 1 &&
+          doc.studentId === studentId &&
+          doc.documentType === input.documentType &&
+          doc.documentNo === (input.documentNo ?? null) &&
+          doc.issuedOn === (input.issuedOn ?? null) &&
+          doc.expiresOn === (input.expiresOn ?? null) &&
+          doc.remarks === (input.remarks ?? null)
+        ) {
+          return toRow(doc);
+        }
+
+        throw new HttpError(
+          409,
+          'This file is already associated with a student document',
+        );
+      }
+
+      const [row] = await tx
+        .insert(studentDocuments)
+        .values({
+          tenantId: tenant.id,
+          studentId,
+          documentType: input.documentType,
+          fileId: input.fileId,
+          documentNo: input.documentNo ?? null,
+          issuedOn: input.issuedOn ?? null,
+          expiresOn: input.expiresOn ?? null,
+          remarks: input.remarks ?? null,
+        })
+        .returning();
+
+      return toRow(row);
+    }, { isolationLevel: 'read committed' });
   } catch (e) {
-    if (isForeignKeyViolation(e)) throw new HttpError(400, 'Invalid fileId provided');
+    if (isUniqueViolation(e)) {
+      throw new HttpError(409, 'Document association already exists');
+    }
+
+    if (isForeignKeyViolation(e)) {
+      throw new HttpError(400, 'Invalid reference ID provided');
+    }
+
     throw e;
   }
 }
@@ -1087,30 +1205,106 @@ export async function updateStudentDocument(
   docId: bigint,
   input: UpdateStudentDocumentInput,
 ) {
-  await loadStudent(tenant.id, studentId);
-  const existing = await loadDocument(tenant.id, studentId, docId);
-
-  const issuedOn = input.issuedOn !== undefined ? input.issuedOn : existing.issuedOn;
-  const expiresOn = input.expiresOn !== undefined ? input.expiresOn : existing.expiresOn;
-  if (issuedOn && expiresOn && expiresOn < issuedOn) {
-    throw new HttpError(400, 'Validation failed', [{ field: 'expiresOn', message: 'Cannot be before issuedOn' }]);
+  if (input.fileId !== undefined) {
+    assertDocumentAdministrator(tenant);
+    await locateFile(tenant, input.fileId);
   }
 
   try {
-    const [row] = await db
-      .update(studentDocuments)
-      .set(input)
-      .where(
-        and(
+    return await db.transaction(async (tx) => {
+      await loadStudent(tenant.id, studentId, tx);
+
+      if (input.fileId !== undefined) {
+        await lockStudentDocumentFile(
+          tx,
+          tenant,
+          input.fileId,
+        );
+      }
+
+      const [existing] = await tx
+        .select()
+        .from(studentDocuments)
+        .where(and(
           eq(studentDocuments.id, docId),
           eq(studentDocuments.studentId, studentId),
           eq(studentDocuments.tenantId, tenant.id),
-        ),
-      )
-      .returning();
-    return toRow(row);
+        ))
+        .for('update');
+
+      if (!existing) {
+        throw new HttpError(404, 'Student document not found');
+      }
+
+      if (input.fileId !== undefined) {
+        const [duplicate] = await tx
+          .select({ id: studentDocuments.id })
+          .from(studentDocuments)
+          .where(and(
+            eq(studentDocuments.tenantId, tenant.id),
+            eq(studentDocuments.fileId, input.fileId),
+            ne(studentDocuments.id, docId),
+          ))
+          .limit(1);
+
+        if (duplicate) {
+          throw new HttpError(
+            409,
+            'This file is already associated with another document',
+          );
+        }
+      }
+
+      const issuedOn =
+        input.issuedOn !== undefined
+          ? input.issuedOn
+          : existing.issuedOn;
+
+      const expiresOn =
+        input.expiresOn !== undefined
+          ? input.expiresOn
+          : existing.expiresOn;
+
+      if (issuedOn && expiresOn && expiresOn < issuedOn) {
+        throw new HttpError(400, 'Validation failed', [
+          {
+            field: 'expiresOn',
+            message: 'Cannot be before issuedOn',
+          },
+        ]);
+      }
+
+      const [row] = await tx
+        .update(studentDocuments)
+        .set({
+          ...input,
+          updatedAt: new Date(),
+          ...(input.fileId !== undefined
+            ? {
+                verifiedStatus: 'pending' as const,
+                verifiedBy: null,
+                verifiedAt: null,
+              }
+            : {}),
+        })
+        .where(and(
+          eq(studentDocuments.id, docId),
+          eq(studentDocuments.studentId, studentId),
+          eq(studentDocuments.tenantId, tenant.id),
+        ))
+        .returning();
+
+      return toRow(row);
+    }, { isolationLevel: 'read committed' });
   } catch (e) {
-    if (isForeignKeyViolation(e)) throw new HttpError(400, 'Invalid fileId provided');
+    if (isUniqueViolation(e)) {
+      throw new HttpError(409, 'Document association already exists');
+    }
+
+    if (isForeignKeyViolation(e)) {
+      throw new HttpError(400, 'Invalid reference ID provided');
+    }
+
     throw e;
   }
 }
@@ -1122,27 +1316,92 @@ export async function verifyStudentDocument(
   docId: bigint,
   input: VerifyStudentDocumentInput,
 ) {
-  await loadStudent(tenant.id, studentId);
-  const existing = await loadDocument(tenant.id, studentId, docId);
+  assertDocumentAdministrator(tenant);
 
-  const isPending = input.verifiedStatus === 'pending';
-  const [row] = await db
-    .update(studentDocuments)
-    .set({
-      verifiedStatus: input.verifiedStatus,
-      verifiedBy: isPending ? null : actor.id,
-      verifiedAt: isPending ? null : new Date(),
-      remarks: input.remarks !== undefined ? input.remarks : existing.remarks,
-    })
-    .where(
-      and(
-        eq(studentDocuments.id, docId),
-        eq(studentDocuments.studentId, studentId),
-        eq(studentDocuments.tenantId, tenant.id),
-      ),
-    )
-    .returning();
-  return toRow(row);
+  if (
+    input.verifiedStatus === 'rejected' &&
+    !input.remarks?.trim()
+  ) {
+    throw new HttpError(400, 'Rejection reason is required');
+  }
+
+  return db.transaction(async (tx) => {
+    await loadStudent(tenant.id, studentId, tx);
+
+    const [existing] = await tx
+      .select()
+      .from(studentDocuments)
+      .where(
+        and(
+          eq(studentDocuments.id, docId),
+          eq(studentDocuments.studentId, studentId),
+          eq(studentDocuments.tenantId, tenant.id),
+        ),
+      )
+      .for('update')
+      .limit(1);
+
+    if (!existing) {
+      throw new HttpError(404, 'Document not found');
+    }
+
+    if (
+      input.expectedFileId !== undefined &&
+      existing.fileId !== input.expectedFileId
+    ) {
+      throw new HttpError(
+        409,
+        'Certificate was replaced. Refresh and review it again'
+      );
+    }
+
+    if (
+      input.expectedFileId !== undefined &&
+      existing.verifiedStatus !== 'pending'
+    ) {
+      throw new HttpError(
+        409,
+        'Certificate already reviewed. Refresh the student profile'
+      );
+    }
+
+    const isPending = input.verifiedStatus === 'pending';
+    const now = new Date();
+
+    const [row] = await tx
+      .update(studentDocuments)
+      .set({
+        updatedAt: now,
+        verifiedStatus: input.verifiedStatus,
+        verifiedBy: isPending ? null : actor.id,
+        verifiedAt: isPending ? null : now,
+        remarks:
+          input.remarks !== undefined
+            ? input.remarks
+            : existing.remarks,
+      })
+      .where(
+        and(
+          eq(studentDocuments.id, docId),
+          eq(studentDocuments.studentId, studentId),
+          eq(studentDocuments.tenantId, tenant.id),
+          eq(
+            studentDocuments.fileId,
+            input.expectedFileId ?? existing.fileId
+          ),
+        ),
+      )
+      .returning();
+
+    if (!row) {
+      throw new HttpError(
+        409,
+        'Document changed. Refresh and try again'
+      );
+    }
+
+    return toRow(row);
+  });
 }
 
 export async function removeStudentDocument(

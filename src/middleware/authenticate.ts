@@ -1,9 +1,9 @@
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, gte } from 'drizzle-orm';
 import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { config } from '../config';
 import { db } from '../db';
-import { users } from '../db/schema';
+import { users, refreshTokens } from '../db/schema';
 import { HttpError } from '../lib/errors';
 import { loadTenantContext } from '../lib/tenant';
 import type { TenantContext } from '../lib/tenant';
@@ -47,9 +47,14 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
   // 2. verify the token; any problem (bad signature, expired, wrong shape) gives the same generic 401
   let sub: string;
   let tid: string | undefined;
+  let issuedAt: number;
   try {
     const payload = jwt.verify(token, config.JWT_ACCESS_SECRET, { algorithms: ['HS256'] });
     if (typeof payload === 'string' || typeof payload.sub !== 'string') throw new Error('bad payload');
+    if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat)) {
+      throw new Error('Missing token issuance time');
+    }
+    issuedAt = payload.iat;
     sub = payload.sub;
     tid = typeof payload.tid === 'string' ? payload.tid : undefined;
   } catch {
@@ -83,6 +88,22 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
   if (tid) {
     const tenant = await loadTenantContext(user.id, BigInt(tid));
     if (!tenant) throw new HttpError(401, 'Unauthorized');
+    // STAFF_TOKEN_REVOCATION_GUARD
+    const [revocation] = await db
+      .select({ id: refreshTokens.id })
+      .from(refreshTokens)
+      .where(and(
+        eq(refreshTokens.userId, user.id),
+        eq(refreshTokens.tenantId, tenant.id),
+        eq(refreshTokens.revokedReason, 'staff_status_changed'),
+        gte(refreshTokens.revokedAt, new Date(issuedAt * 1000)),
+      ))
+      .limit(1);
+
+    if (revocation) {
+      throw new HttpError(401, 'Session expired. Please sign in again');
+    }
+
     req.tenant = tenant;
   }
 

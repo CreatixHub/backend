@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 export const STAFF_TYPES = ['teaching', 'non_teaching'] as const;
 export const EMPLOYMENT_TYPES = ['full_time', 'part_time', 'contract', 'visiting'] as const;
-export const STAFF_STATUSES = ['active', 'on_leave', 'suspended', 'left'] as const;
+export const STAFF_STATUSES = ['active', 'inactive', 'on_leave', 'suspended', 'left'] as const;
 
 const id = z.coerce.bigint().positive();
 const text = (max: number) => z.string().trim().min(1).max(max);

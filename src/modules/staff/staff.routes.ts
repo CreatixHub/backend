@@ -1,3 +1,4 @@
+import { HttpError } from '../../lib/errors';
 import { Router } from 'express';
 import { parseId } from '../../lib/bigint';
 import { created, noContent, ok } from '../../lib/respond';
@@ -62,6 +63,14 @@ staffRouter.post('/', requirePermission('staff.create'), async (req, res) => {
 
 staffRouter.patch('/:id', requirePermission('staff.edit'), async (req, res) => {
   const input = updateStaffSchema.parse(req.body);
+
+  if (input.status !== undefined) {
+    const tenant = currentTenant(req);
+
+    if (!tenant.roles.includes('admin') && !tenant.roles.includes('owner')) {
+      throw new HttpError(403, 'Only administrators can change staff status');
+    }
+  }
   ok(res, await staffService.updateStaff(currentTenant(req), currentUser(req), parseId(req.params.id), input));
 });
 

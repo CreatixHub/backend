@@ -1,6 +1,6 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, notExists } from "drizzle-orm";
 import { db } from "../db";
-import { membershipRoles, memberships, organizations, permissions, rolePermissions, roles } from "../db/schema";
+import { membershipRoles, memberships, organizations, permissions, rolePermissions, roles, staff } from "../db/schema";
 
 // Which school a person is acting in right now, and what they may do THERE.
 export interface TenantContext {
@@ -18,6 +18,25 @@ export function hasPermission(tenant: TenantContext, code: string): boolean {
 
 // The school must be active and not deleted. Shared by every query below.
 const activeTenant = () => and(eq(organizations.status, "active"), isNull(organizations.deletedAt));
+
+// Employment restrictions are independent of membership restrictions.
+// Reactivating a teacher must not override a blocked membership.
+const staffAccessAllowed = () =>
+  notExists(
+    db
+      .select({ id: staff.id })
+      .from(staff)
+      .where(
+        and(
+          eq(staff.userId, memberships.userId),
+          eq(staff.tenantId, memberships.tenantId),
+          eq(staff.staffType, "teaching"),
+          isNull(staff.deletedAt),
+          inArray(staff.status, ["inactive", "suspended", "left"]),
+        ),
+      ),
+  );
+
 
 // Every role (+ the permissions it grants) a set of memberships hold, grouped by membership id.
 async function loadRolesByMembership(membershipIds: bigint[]): Promise<Map<bigint, string[]>> {
@@ -52,7 +71,7 @@ export async function loadTenantContext(userId: bigint, tenantId: bigint): Promi
       and(
         eq(memberships.userId, userId),
         eq(memberships.tenantId, tenantId),
-        eq(memberships.status, "active"),
+        eq(memberships.status, "active"), staffAccessAllowed(),
         activeTenant(),
       ),
     )
@@ -92,7 +111,7 @@ export async function listMyOrganizations(userId: bigint) {
     })
     .from(memberships)
     .innerJoin(organizations, eq(memberships.tenantId, organizations.id))
-    .where(and(eq(memberships.userId, userId), eq(memberships.status, "active"), activeTenant()))
+    .where(and(eq(memberships.userId, userId), eq(memberships.status, "active"), staffAccessAllowed(), activeTenant()))
     .orderBy(asc(memberships.id));
 
   const rolesByMembership = await loadRolesByMembership(rows.map((r) => r.membershipId));
@@ -115,7 +134,7 @@ export async function pickTenantId(userId: bigint, preferredSlug?: string): Prom
       .where(
         and(
           eq(memberships.userId, userId),
-          eq(memberships.status, "active"),
+          eq(memberships.status, "active"), staffAccessAllowed(),
           activeTenant(),
           eq(organizations.slug, preferredSlug.toLowerCase()),
         ),
@@ -127,7 +146,7 @@ export async function pickTenantId(userId: bigint, preferredSlug?: string): Prom
     .select({ tenantId: memberships.tenantId })
     .from(memberships)
     .innerJoin(organizations, eq(memberships.tenantId, organizations.id))
-    .where(and(eq(memberships.userId, userId), eq(memberships.status, "active"), activeTenant()))
+    .where(and(eq(memberships.userId, userId), eq(memberships.status, "active"), staffAccessAllowed(), activeTenant()))
     .orderBy(asc(memberships.id))
     .limit(1);
   return first?.tenantId ?? null;

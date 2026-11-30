@@ -396,7 +396,7 @@ export const staff = pgTable(
     index("staff_reports_to_id_idx").on(t.reportsToId),
     check("staff_max_periods_per_week_range", sql`${t.maxPeriodsPerWeek} BETWEEN 1 AND 35`),
   ],
-);
+);                                     
 
 // The extra subjects a teacher can teach, besides their primary subject (staff.primary_subject_id).
 export const staffSubjects = pgTable(
