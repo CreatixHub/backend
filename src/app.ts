@@ -1,4 +1,4 @@
-﻿import cookieParser from "cookie-parser";
+import cookieParser from "cookie-parser";
 import cors from "cors";
 import express from "express";
 import rateLimit from "express-rate-limit";
@@ -14,6 +14,7 @@ import { ok } from "./lib/respond";
 import { errorHandler } from "./middleware/errorHandler";
 import { publicAuthRouter } from "./modules/auth/auth.routes";
 import { authenticate } from "./middleware/authenticate";
+import { requirePasswordChange } from "./middleware/requirePasswordChange";
 import { privateAuthRouter } from "./modules/auth/auth.routes";
 import { docsEnabled, docsRouter } from "./docs/docs.routes";
 import { membersRouter } from "./modules/members/members.routes";
@@ -122,6 +123,9 @@ export function createApp() {
   // ---- UNCOMMENT each line when its chapter's code is finished (and add the imports at the top) ----
   app.use("/api/auth", publicAuthRouter); // signup, login, refresh, logout  (public)
   app.use("/api", authenticate); // THE DIVIDING LINE: everything below needs a signed-in person
+
+  // Enforce mandatory password changes before protected ERP routes.
+  app.use("/api", requirePasswordChange);
   app.use("/api/auth", privateAuthRouter); // me, switch-organization
   app.use("/api/organizations", organizationsRouter);
   app.use("/api/members", membersRouter);

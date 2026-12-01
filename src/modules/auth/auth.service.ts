@@ -14,7 +14,7 @@ import {
 import type { TenantContext } from "../../lib/tenant";
 import type { AuthUser } from "../../middleware/authenticate";
 import type { LoginInput, SignupInput } from "./auth.schemas";
-import { createSession } from "./session";
+import { createVersionedSession } from "./session";
 import type { ClientMeta } from "./session";
 
 // What every auth function returns; auth.routes.ts hands it to sendSession().
@@ -40,6 +40,7 @@ const PUBLIC_USER_COLUMNS = {
   status: users.status,
   mustChangePassword: users.mustChangePassword,
   mfaEnabled: users.mfaEnabled,
+  version: users.version,
 };
 
 function normalizeIp(raw?: string): string | null {
@@ -79,10 +80,11 @@ export async function signup(input: SignupInput, meta: ClientMeta): Promise<Auth
       })
       .returning(PUBLIC_USER_COLUMNS);
 
-    const session = await createSession({
+    const session = await createVersionedSession({
       userId: user.id,
       tenantId: null,
       meta,
+      expectedCredentialVersion: user.version,
     });
     return { session, user, tenant: null, organizations: [] };
   } catch (e) {
@@ -124,24 +126,37 @@ export async function login(input: LoginInput, meta: ClientMeta): Promise<AuthRe
 
   if (!canVerify) await argon2.verify(await dummyHash, input.password);
 
+  // LOGIN_COUNTER_CONCURRENCY_GUARD
   if (user && !isLocked && user.passwordHash && !passwordOk && user.status === "active") {
-    const nextCount = Math.min(user.failedLoginCount + 1, 32767);
+
     await db
       .update(users)
       .set({
-        failedLoginCount: nextCount,
-        ...(nextCount >= MAX_FAILED_LOGIN_ATTEMPTS
-          ? { lockedUntil: new Date(Date.now() + LOCK_MINUTES * 60_000) }
-          : {}),
+        failedLoginCount: sql`LEAST(${users.failedLoginCount} + 1, 32767)`,
+        lockedUntil: sql`
+          CASE
+            WHEN ${users.failedLoginCount} + 1 >= ${MAX_FAILED_LOGIN_ATTEMPTS}
+            THEN NOW() + (${LOCK_MINUTES} * INTERVAL '1 minute')
+            ELSE ${users.lockedUntil}
+          END
+        `,
       })
-      .where(eq(users.id, user.id));
+      .where(and(
+        eq(users.id, user.id),
+        eq(users.version, user.version),
+        eq(users.passwordHash, user.passwordHash),
+        eq(users.status, 'active'),
+        isNull(users.deletedAt),
+        identifierCond,
+        sql`(${users.lockedUntil} IS NULL OR ${users.lockedUntil} <= NOW())`,
+      ));
   }
 
   // one generic failure for: unknown email, wrong password, disabled/invited/locked account
   if (!user || isLocked || !passwordOk || user.status !== "active") throw invalid();
 
-  // record login
-  await db
+  // Record login only if the verified account is still valid.
+  const updatedLogin = await db
     .update(users)
     .set({
       lastLoginAt: new Date(),
@@ -149,17 +164,31 @@ export async function login(input: LoginInput, meta: ClientMeta): Promise<AuthRe
       failedLoginCount: 0,
       lockedUntil: null,
     })
-    .where(eq(users.id, user.id));
+    .where(and(
+      eq(users.id, user.id),
+      eq(users.version, user.version),
+      eq(users.passwordHash, user.passwordHash!),
+      eq(users.status, 'active'),
+      isNull(users.deletedAt),
+      identifierCond,
+      sql`(${users.lockedUntil} IS NULL OR ${users.lockedUntil} <= NOW())`,
+    ))
+    .returning({ id: users.id });
+
+  if (updatedLogin.length !== 1) {
+    throw invalid();
+  }
 
   // choose the school to start in (none yet for a new person)
   const tenantId = await pickTenantId(user.id, input.organization);
   const tenant = tenantId ? await loadTenantContext(user.id, tenantId) : null;
 
   // start the session
-  const session = await createSession({
+  const session = await createVersionedSession({
     userId: user.id,
     tenantId: tenant?.id ?? null,
     meta,
+    expectedCredentialVersion: user.version,
   });
 
   const publicUser: AuthUser = {
@@ -206,7 +235,7 @@ export async function refresh(cookieToken: string | undefined, meta: ClientMeta)
       throw new HttpError(409, 'Session refresh in progress');
     }
     // an OLD token was replayed much later: somebody copied it. Kill the whole login.
-    await revokeFamily(row.familyId, 'reuse_detected');
+    await revokeFamily(row.userId, row.familyId, 'reuse_detected');
     throw new HttpError(401, 'Unauthorized');
   }
   if (row.expiresAt < new Date()) throw new HttpError(401, 'Unauthorized');
@@ -233,11 +262,13 @@ export async function refresh(cookieToken: string | undefined, meta: ClientMeta)
     tenant = fallbackId ? await loadTenantContext(user.id, fallbackId) : null;
   }
 
-  const session = await createSession({
+  const session = await createVersionedSession({
     userId: user.id,
     tenantId: tenant?.id ?? null,
     meta,
-    familyId: row.familyId, // same chain, so one logout or one theft signal covers it all
+    expectedCredentialVersion: user.version,
+    familyId: row.familyId,
+    sourceRefreshTokenId: row.id,
   });
   return { session, user, tenant, organizations: await listMyOrganizations(user.id) };
 }
@@ -245,11 +276,14 @@ export async function refresh(cookieToken: string | undefined, meta: ClientMeta)
 export async function logout(cookieToken: string | undefined): Promise<void> {
   if (!cookieToken) return; // nothing to revoke; logging out must never fail
   const [row] = await db
-    .select({ familyId: refreshTokens.familyId })
+    .select({
+      userId: refreshTokens.userId,
+      familyId: refreshTokens.familyId,
+    })
     .from(refreshTokens)
     .where(eq(refreshTokens.tokenHash, sha256(cookieToken)))
     .limit(1);
-  if (row) await revokeFamily(row.familyId, 'logout');
+  if (row) await revokeFamily(row.userId, row.familyId, 'logout');
 }
 
 // ---------------------------------------------------------------- C10c
@@ -258,7 +292,34 @@ export async function switchOrganization(
   slug: string,
   cookieToken: string | undefined,
   meta: ClientMeta,
+  expectedCredentialVersion: number | undefined,
 ): Promise<AuthResult> {
+  // ORGANIZATION_SWITCH_VERSION_GUARD
+  if (
+    typeof expectedCredentialVersion !== 'number' ||
+    !Number.isSafeInteger(expectedCredentialVersion) ||
+    expectedCredentialVersion < 1
+  ) {
+    throw new HttpError(401, 'Session expired. Please sign in again');
+  }
+
+  const [verifiedAccount] = await db
+    .select({ version: users.version })
+    .from(users)
+    .where(and(
+      eq(users.id, userId),
+      eq(users.status, 'active'),
+      isNull(users.deletedAt),
+    ))
+    .limit(1);
+
+  if (
+    !verifiedAccount ||
+    verifiedAccount.version !== expectedCredentialVersion
+  ) {
+    throw new HttpError(401, 'Session expired. Please sign in again');
+  }
+
   // The person's own active membership in the school with that slug. We query it directly (pickTenantId would
   // FALL BACK to another school). Same 403 whether the school does not exist or the person is not in it.
   const noAccess = () => new HttpError(403, 'You do not have access to this organization');
@@ -283,6 +344,7 @@ export async function switchOrganization(
 
   // Take over the current login chain if the cookie belongs to this person and is still unused.
   let familyId: string | undefined;
+  let sourceRefreshTokenId: bigint | undefined;
   if (cookieToken) {
     const [row] = await db
       .select()
@@ -297,7 +359,10 @@ export async function switchOrganization(
           and(eq(refreshTokens.id, row.id), isNull(refreshTokens.usedAt), isNull(refreshTokens.revokedAt)),
         )
         .returning({ id: refreshTokens.id });
-      if (claimed.length === 1) familyId = row.familyId;
+      if (claimed.length === 1) {
+        familyId = row.familyId;
+        sourceRefreshTokenId = row.id;
+      }
     }
   }
 
@@ -308,14 +373,58 @@ export async function switchOrganization(
     .limit(1);
   if (!user) throw new HttpError(401, 'Unauthorized');
 
-  const session = await createSession({ userId, tenantId: tenant.id, meta, familyId });
+  if (user.version !== expectedCredentialVersion) {
+    throw new HttpError(401, 'Session expired. Please sign in again');
+  }
+
+  // SECURE_ORGANIZATION_SWITCH
+  if (!familyId || sourceRefreshTokenId === undefined) {
+    throw new HttpError(
+      401,
+      'Session expired. Please sign in again',
+    );
+  }
+
+  const session = await createVersionedSession({
+    userId,
+    tenantId: tenant.id,
+    meta,
+    expectedCredentialVersion,
+    familyId,
+    sourceRefreshTokenId,
+  });
   return { session, user, tenant, organizations: await listMyOrganizations(userId) };
 }
 
 // Revokes every refresh token of one login chain.
-export function revokeFamily(familyId: string, reason: string) {
-  return db
-    .update(refreshTokens)
-    .set({ revokedAt: new Date(), revokedReason: reason })
-    .where(and(eq(refreshTokens.familyId, familyId), isNull(refreshTokens.revokedAt)));
+export async function revokeFamily(
+  userId: bigint,
+  familyId: string,
+  reason: string,
+): Promise<void> {
+  // SESSION_FAMILY_CONCURRENCY_GUARD
+  await db.transaction(async tx => {
+
+    // Use the same account lock as session creation.
+    const [account] = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.id, userId))
+      .for('update')
+      .limit(1);
+
+    if (!account) return;
+
+    await tx
+      .update(refreshTokens)
+      .set({
+        revokedAt: new Date(),
+        revokedReason: reason,
+      })
+      .where(and(
+        eq(refreshTokens.userId, userId),
+        eq(refreshTokens.familyId, familyId),
+        isNull(refreshTokens.revokedAt),
+      ));
+  });
 }

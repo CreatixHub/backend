@@ -238,3 +238,70 @@ export type UpdateStudentGuardianInput = z.infer<typeof updateStudentGuardianSch
 export type CreateStudentDocumentInput = z.infer<typeof createStudentDocumentSchema>;
 export type UpdateStudentDocumentInput = z.infer<typeof updateStudentDocumentSchema>;
 export type VerifyStudentDocumentInput = z.infer<typeof verifyStudentDocumentSchema>;
+
+
+// ================================================================
+// Combined student profile update
+// ================================================================
+
+const profilePersonalFields = z.object({
+  firstName: studentFields.firstName,
+  lastName: studentFields.lastName,
+  dob: studentFields.dob,
+  gender: studentFields.gender,
+  bloodGroup: studentFields.bloodGroup,
+  socialCategory: studentFields.socialCategory,
+}).partial().strict();
+
+const profileGuardianContactFields = z.object({
+  fullName: guardianFields.fullName,
+  phone: guardianFields.phone,
+  email: guardianFields.email,
+  occupation: guardianFields.occupation,
+  addressLine1: guardianFields.addressLine1,
+}).partial().strict().refine(
+  nonEmpty,
+  'No guardian contact changes',
+);
+
+export const updateStudentProfileSchema = z.object({
+  personal: profilePersonalFields.optional(),
+
+  guardians: z.array(
+    z.object({
+      guardianId: id,
+      changes: profileGuardianContactFields,
+    }).strict(),
+  ).max(10).optional(),
+}).strict().superRefine((value, ctx) => {
+  const personalCount = Object.keys(
+    value.personal ?? {},
+  ).length;
+
+  const guardianUpdates = value.guardians ?? [];
+
+  if (
+    personalCount === 0 &&
+    guardianUpdates.length === 0
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'No profile changes provided',
+    });
+  }
+
+  const ids = guardianUpdates.map(
+    item => String(item.guardianId),
+  );
+
+  if (new Set(ids).size !== ids.length) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['guardians'],
+      message: 'Duplicate guardian updates are not allowed',
+    });
+  }
+});
+
+export type UpdateStudentProfileInput =
+  z.infer<typeof updateStudentProfileSchema>;

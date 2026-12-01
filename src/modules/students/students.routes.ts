@@ -21,6 +21,26 @@ import {
   verifyStudentDocumentSchema,
 } from './students.schemas';
 import * as svc from './students.service';
+import {
+  getStudentCredentials,
+  updateCredentialUsername,
+  resetCredentialPassword,
+} from './studentCredentials';
+
+import {
+  updateCredentialUsernameSchema,
+  resetCredentialPasswordSchema,
+} from './studentCredentials.schemas';
+
+import rateLimit from 'express-rate-limit';
+import type {
+  Request,
+  Response,
+  NextFunction,
+} from 'express';
+
+import { HttpError } from '../../lib/errors';
+import { ZodError } from 'zod';
 
 // ---- /api/students
 export const studentsRouter = Router();
@@ -48,6 +68,128 @@ studentsRouter.get('/:id', requirePermission('students.view'), async (req, res) 
 studentsRouter.post('/', requirePermission('students.create'), async (req, res) => {
   created(res, await svc.createStudent(currentTenant(req), currentUser(req), createStudentSchema.parse(req.body)));
 });
+
+studentsRouter.get(
+  '/:id/credentials',
+  requirePermission('students.edit'),
+  async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+
+    ok(
+      res,
+      await getStudentCredentials(
+        currentTenant(req),
+        parseId(req.params.id),
+      ),
+    );
+  },
+);
+
+// CREDENTIAL_MUTATION_ENDPOINTS
+
+function protectCredentialMutation(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Pragma', 'no-cache');
+
+  const tenant = currentTenant(req);
+
+  currentUser(req);
+
+  if (!tenant.roles.some(
+    role => role === 'admin' || role === 'owner',
+  )) {
+    throw new HttpError(
+      403,
+      'Administrator access required',
+    );
+  }
+
+  next();
+}
+
+const credentialMutationLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+
+  keyGenerator: req =>
+    `credential:${currentUser(req).id.toString()}`,
+
+  message: {
+    message: 'Too many credential changes. Please try again later.',
+  },
+});
+
+function handleCredentialMutationError(
+  error: unknown,
+): never {
+  if (
+    error instanceof HttpError ||
+    error instanceof ZodError
+  ) {
+    throw error;
+  }
+
+  // Do not forward raw database errors containing
+  // potentially sensitive credential parameters.
+  throw new HttpError(
+    500,
+    'Credential operation could not be completed. Reload the profile before trying again.',
+  );
+}
+
+studentsRouter.patch(
+  '/:id/credentials/username',
+  protectCredentialMutation,
+  requirePermission('students.edit'),
+  credentialMutationLimiter,
+  async (req, res) => {
+    try {
+      const input =
+        updateCredentialUsernameSchema.parse(req.body);
+
+      const result = await updateCredentialUsername(
+        currentTenant(req),
+        currentUser(req).id,
+        parseId(req.params.id),
+        input,
+      );
+
+      ok(res, result);
+    } catch (error) {
+      handleCredentialMutationError(error);
+    }
+  },
+);
+
+studentsRouter.post(
+  '/:id/credentials/reset-password',
+  protectCredentialMutation,
+  requirePermission('students.edit'),
+  credentialMutationLimiter,
+  async (req, res) => {
+    try {
+      const input =
+        resetCredentialPasswordSchema.parse(req.body);
+
+      const result = await resetCredentialPassword(
+        currentTenant(req),
+        currentUser(req).id,
+        parseId(req.params.id),
+        input,
+      );
+
+      ok(res, result);
+    } catch (error) {
+      handleCredentialMutationError(error);
+    }
+  },
+);
 
 studentsRouter.patch('/:id', requirePermission('students.edit'), async (req, res) => {
   const input = updateStudentSchema.parse(req.body);
@@ -87,6 +229,25 @@ studentsRouter.patch('/:id/guardians/:guardianId', requirePermission('students.e
     ),
   );
 });
+
+studentsRouter.patch(
+  '/:id/guardians/:guardianId/contact',
+  requirePermission('students.edit'),
+  async (req, res) => {
+    const input = updateGuardianSchema.parse(req.body);
+
+    ok(
+      res,
+      await svc.synchronizeGuardianContact(
+        currentTenant(req),
+        currentUser(req),
+        parseId(req.params.id),
+        parseId(req.params.guardianId),
+        input,
+      ),
+    );
+  },
+);
 
 studentsRouter.delete('/:id/guardians/:guardianId', requirePermission('students.edit'), async (req, res) => {
   await svc.unlinkStudentGuardian(

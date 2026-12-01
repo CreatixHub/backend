@@ -25,7 +25,13 @@ async function main() {
     const { user, session } = await signup({ fullName: 'Planner Demo Admin', email, password }, {});
     try {
       await createOrganization({ name: 'Planner Demo School', slug, timezone: 'Asia/Kolkata' }, user);
-      const { tenant } = await switchOrganization(user.id, slug, session.refreshToken, {});
+      const { tenant } = await switchOrganization(
+        user.id,
+        slug,
+        session.refreshToken,
+        {},
+        user.version,
+      );
       if (!tenant) throw new Error(`The demo owner could not access the new school ${slug}.`);
       const yearId = await resolveAcademicYearId(tenant);
       await seedPlannerCurriculum(tenant, yearId);
