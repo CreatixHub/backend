@@ -1445,3 +1445,222 @@ export async function removeStudentDocument(
       ),
     );
 }
+
+export async function synchronizeGuardianContact(
+  tenant: TenantContext,
+  _actor: AuthUser,
+  studentId: bigint,
+  guardianId: bigint,
+  input: UpdateGuardianInput,
+) {
+  if (!tenant.roles.some(
+    (role) => role === 'admin' || role === 'owner'
+  )) {
+    throw new HttpError(403, 'Permission denied');
+  }
+
+  const allowed = [
+    'fullName',
+    'phone',
+    'email',
+    'occupation',
+    'addressLine1',
+  ];
+
+  if (
+    Object.keys(input).length === 0 ||
+    Object.keys(input).some(
+      (key) => !allowed.includes(key)
+    )
+  ) {
+    throw new HttpError(400, 'Invalid guardian contact fields');
+  }
+
+  return db.transaction(async (tx) =>
+    synchronizeGuardianContactInTransaction(
+      tx,
+      tenant,
+      studentId,
+      guardianId,
+      input,
+    ),
+  );
+}
+
+async function synchronizeGuardianContactInTransaction(
+  tx: Tx,
+  tenant: TenantContext,
+  studentId: bigint,
+  guardianId: bigint,
+  input: UpdateGuardianInput,
+) {
+  if (!tenant.roles.some(
+    (role) => role === 'admin' || role === 'owner'
+  )) {
+    throw new HttpError(403, 'Permission denied');
+  }
+
+  const allowed = [
+    'fullName',
+    'phone',
+    'email',
+    'occupation',
+    'addressLine1',
+  ];
+
+  if (
+    Object.keys(input).length === 0 ||
+    Object.keys(input).some(
+      (key) => !allowed.includes(key)
+    )
+  ) {
+    throw new HttpError(400, 'Invalid guardian contact fields');
+  }
+
+
+    const [guardian] = await tx
+      .select()
+      .from(guardians)
+      .where(and(
+        eq(guardians.id, guardianId),
+        eq(guardians.tenantId, tenant.id),
+        isNull(guardians.deletedAt),
+      ))
+      .for('update')
+      .limit(1);
+
+    if (!guardian) {
+      throw new HttpError(404, 'Guardian not found');
+    }
+
+    const linked = await tx
+      .select({
+        studentId: students.id,
+      })
+      .from(studentGuardians)
+      .innerJoin(
+        students,
+        eq(studentGuardians.studentId, students.id),
+      )
+      .where(and(
+        eq(studentGuardians.guardianId, guardianId),
+        eq(studentGuardians.tenantId, tenant.id),
+        eq(students.tenantId, tenant.id),
+        isNull(students.deletedAt),
+      ))
+      .orderBy(asc(students.id))
+      .for('update');
+
+    if (!linked.some(
+      (item) => item.studentId === studentId
+    )) {
+      throw new HttpError(
+        404,
+        'Guardian is not linked to this student',
+      );
+    }
+
+    if (
+      guardian.relation === 'father' ||
+      guardian.relation === 'mother'
+    ) {
+      for (const child of linked) {
+        const parentLinks = await tx
+          .select({
+            guardianId: guardians.id,
+          })
+          .from(studentGuardians)
+          .innerJoin(
+            guardians,
+            eq(studentGuardians.guardianId, guardians.id),
+          )
+          .where(and(
+            eq(studentGuardians.tenantId, tenant.id),
+            eq(studentGuardians.studentId, child.studentId),
+            eq(guardians.tenantId, tenant.id),
+            eq(guardians.relation, guardian.relation),
+            isNull(guardians.deletedAt),
+          ));
+
+        if (
+          parentLinks.length !== 1 ||
+          parentLinks[0]?.guardianId !== guardianId
+        ) {
+          throw new HttpError(
+            409,
+            'Conflicting parent relationship. Review guardian links first.',
+          );
+        }
+      }
+    }
+
+    const [updated] = await tx
+      .update(guardians)
+      .set(guardianToColumns(input))
+      .where(and(
+        eq(guardians.id, guardianId),
+        eq(guardians.tenantId, tenant.id),
+        isNull(guardians.deletedAt),
+      ))
+      .returning();
+
+    if (!updated) {
+      throw new HttpError(409, 'Guardian update failed');
+    }
+
+    const patch: Partial<StudentInsert> = {};
+
+    if (guardian.relation === 'father') {
+      if (input.fullName !== undefined)
+        patch.fatherName = updated.fullName;
+
+      if (input.phone !== undefined)
+        patch.fatherPhone = updated.phone;
+
+      if (input.email !== undefined)
+        patch.fatherEmail = updated.email;
+
+      if (input.occupation !== undefined)
+        patch.fatherOccupation = updated.occupation;
+    }
+
+    if (guardian.relation === 'mother') {
+      if (input.fullName !== undefined)
+        patch.motherName = updated.fullName;
+
+      if (input.phone !== undefined)
+        patch.motherPhone = updated.phone;
+
+      if (input.email !== undefined)
+        patch.motherEmail = updated.email;
+
+      if (input.occupation !== undefined)
+        patch.motherOccupation = updated.occupation;
+    }
+
+    if (Object.keys(patch).length > 0) {
+      for (const child of linked) {
+        const [saved] = await tx
+          .update(students)
+          .set(patch)
+          .where(and(
+            eq(students.id, child.studentId),
+            eq(students.tenantId, tenant.id),
+            isNull(students.deletedAt),
+          ))
+          .returning({ id: students.id });
+
+        if (!saved) {
+          throw new HttpError(
+            409,
+            'Linked student changed. Please retry.',
+          );
+        }
+      }
+    }
+
+    return {
+      guardian: toRow(updated),
+      linkedStudentCount: linked.length,
+    };
+}

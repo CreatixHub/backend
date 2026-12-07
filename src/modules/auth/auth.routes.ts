@@ -84,12 +84,31 @@ privateAuthRouter.post('/switch-organization', async (req, res) => {
   const refreshToken = mobile
     ? (typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : undefined)
     : req.cookies?.rt;
-  sendSession(res, 200, await auth.switchOrganization(currentUser(req).id, organization, refreshToken, clientMeta(req)), mobile);
+  const user = currentUser(req);
+
+  sendSession(
+    res,
+    200,
+    await auth.switchOrganization(
+      user.id,
+      organization,
+      refreshToken,
+      clientMeta(req),
+      user.version,
+    ),
+    mobile,
+  );
 });
 
 // Change the signed-in user's own password (also used for the first-login forced change).
 privateAuthRouter.post('/change-password', authLimiter, async (req, res) => {
   const input = changePasswordSchema.parse(req.body);
-  await changePassword(currentUser(req), input, req.cookies?.rt);
+  await changePassword(currentUser(req), input);
+
+  // Clear the browser cookie only after the transaction succeeds.
+  if (!isMobileClient(req)) {
+    clearRefreshCookie(res);
+  }
+
   noContent(res);
 });

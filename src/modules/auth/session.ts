@@ -3,7 +3,9 @@ import jwt from "jsonwebtoken";
 import { randomBytes, randomUUID } from "node:crypto";
 import { config } from "../../config";
 import { db } from "../../db";
-import { refreshTokens } from "../../db/schema";
+import { refreshTokens, users } from "../../db/schema";
+import { and, eq, isNull } from "drizzle-orm";
+import { HttpError } from "../../lib/errors";
 import { sha256 } from "../../lib/hash";
 import { created, ok } from "../../lib/respond";
 import type { TenantContext } from "../../lib/tenant";
@@ -21,9 +23,19 @@ export function isMobileClient(req: Request): boolean {
 }
 
 // The access token says WHO the person is and which school they are acting in (tid). Absent tid = no school yet.
-export function signAccessToken(userId: bigint, tenantId: bigint | null): string {
+export function signAccessToken(
+  userId: bigint,
+  tenantId: bigint | null,
+  credentialVersion?: number,
+): string {
   return jwt.sign(
-    { sub: String(userId), ...(tenantId ? { tid: String(tenantId) } : {}) },
+    {
+      sub: String(userId),
+      ...(tenantId ? { tid: String(tenantId) } : {}),
+      ...(credentialVersion !== undefined
+        ? { cv: credentialVersion }
+        : {}),
+    },
     config.JWT_ACCESS_SECRET,
     { algorithm: "HS256", expiresIn: config.JWT_ACCESS_TTL, jwtid: randomUUID() },
   );
@@ -147,4 +159,100 @@ export function sendSession(
 
   if (status === 201) created(res, data);
   else ok(res, data);
+}
+
+/**
+ * Creates a session only when the credential revision
+ * matches the revision verified by the caller.
+ */
+export async function createVersionedSession(args: {
+  userId: bigint;
+  tenantId: bigint | null;
+  meta: ClientMeta;
+  expectedCredentialVersion: number;
+  familyId?: string;
+  sourceRefreshTokenId?: bigint;
+}) {
+  return db.transaction(async tx => {
+    const [account] = await tx
+      .select({
+        version: users.version,
+        status: users.status,
+      })
+      .from(users)
+      .where(and(
+        eq(users.id, args.userId),
+        isNull(users.deletedAt),
+      ))
+      .for('update')
+      .limit(1);
+
+    if (
+      !account ||
+      account.status !== 'active' ||
+      account.version !== args.expectedCredentialVersion
+    ) {
+      throw new HttpError(
+        401,
+        'Account credentials have changed. Please sign in again',
+      );
+    }
+
+    // REFRESH_SOURCE_PROTECTION
+    if (args.sourceRefreshTokenId !== undefined) {
+      const [source] = await tx
+        .select({
+          id: refreshTokens.id,
+          userId: refreshTokens.userId,
+          familyId: refreshTokens.familyId,
+          usedAt: refreshTokens.usedAt,
+          revokedAt: refreshTokens.revokedAt,
+          expiresAt: refreshTokens.expiresAt,
+        })
+        .from(refreshTokens)
+        .where(eq(
+          refreshTokens.id,
+          args.sourceRefreshTokenId,
+        ))
+        .for('update')
+        .limit(1);
+
+      if (
+        !source ||
+        source.userId !== args.userId ||
+        source.familyId !== args.familyId ||
+        !source.usedAt ||
+        source.revokedAt ||
+        source.expiresAt <= new Date()
+      ) {
+        throw new HttpError(
+          401,
+          'Session expired. Please sign in again',
+        );
+      }
+    }
+
+    const refreshToken = randomBytes(48).toString('base64url');
+
+    await tx.insert(refreshTokens).values({
+      userId: args.userId,
+      tenantId: args.tenantId,
+      familyId: args.familyId ?? randomUUID(),
+      tokenHash: sha256(refreshToken),
+      userAgent: args.meta.userAgent?.slice(0, 300),
+      ip: args.meta.ip,
+      expiresAt: new Date(
+        Date.now() + config.REFRESH_TTL_DAYS * 86_400_000
+      ),
+    });
+
+    return {
+      accessToken: signAccessToken(
+        args.userId,
+        args.tenantId,
+        account.version,
+      ),
+      refreshToken,
+    };
+  });
 }

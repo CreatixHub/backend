@@ -24,6 +24,7 @@ export interface AuthUser {
   status: string;
   mustChangePassword: boolean;
   mfaEnabled: boolean;
+  version?: number;
 }
 
 // Use inside route handlers: the signed-in person, or 401.
@@ -48,6 +49,7 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
   let sub: string;
   let tid: string | undefined;
   let issuedAt: number;
+  let credentialVersion: number | undefined;
   try {
     const payload = jwt.verify(token, config.JWT_ACCESS_SECRET, { algorithms: ['HS256'] });
     if (typeof payload === 'string' || typeof payload.sub !== 'string') throw new Error('bad payload');
@@ -55,6 +57,18 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
       throw new Error('Missing token issuance time');
     }
     issuedAt = payload.iat;
+
+    if (payload.cv !== undefined) {
+      if (
+        typeof payload.cv !== 'number' ||
+        !Number.isSafeInteger(payload.cv) ||
+        payload.cv < 1
+      ) {
+        throw new Error('Invalid credential version');
+      }
+
+      credentialVersion = payload.cv;
+    }
     sub = payload.sub;
     tid = typeof payload.tid === 'string' ? payload.tid : undefined;
   } catch {
@@ -78,11 +92,24 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
       status: users.status,
       mustChangePassword: users.mustChangePassword,
       mfaEnabled: users.mfaEnabled,
+      version: users.version,
     })
     .from(users)
     .where(and(eq(users.id, BigInt(sub)), eq(users.status, 'active'), isNull(users.deletedAt)))
     .limit(1);
   if (!user) throw new HttpError(401, 'Unauthorized');
+
+  // JWT_CREDENTIAL_VERSION_GUARD
+  if (
+    credentialVersion === undefined
+      ? user.version !== 1
+      : credentialVersion !== user.version
+  ) {
+    throw new HttpError(
+      401,
+      'Session expired. Please sign in again',
+    );
+  }
 
   // 4. if the token names a school, the membership and the school must still be active
   if (tid) {
