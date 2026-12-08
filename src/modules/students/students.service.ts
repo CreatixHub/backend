@@ -480,7 +480,7 @@ export async function listStudents(tenant: TenantContext, actor: AuthUser, q: Li
       .leftJoin(classes, and(
         eq(classes.tenantId, tenant.id),
         isNull(classes.deletedAt),
-        sql`${classes.id}::text = coalesce(${admissions.classId}::text, "students"."import_data"->'__importContext'->>'classId')`
+        sql`${classes.id}::text = ${admissions.classId}::text`
       ))
       .where(where)
       .orderBy(asc(students.admissionNo), asc(students.id))
