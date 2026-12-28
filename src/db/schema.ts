@@ -1,6 +1,7 @@
 import { relations, sql } from "drizzle-orm";
 import {
   type AnyPgColumn,
+  customType,
   bigint,
   bigserial,
   boolean,
@@ -174,6 +175,17 @@ export const files = pgTable(
     index("files_tenant_id_purpose_idx").on(t.tenantId, t.purpose),
   ],
 );
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => 'bytea' });
+
+// The bytes of a file kept in the shared database rather than on one server's disk (teacher photos), so every
+// machine running the backend can serve them. Disk-stored files simply have no row here.
+export const fileContents = pgTable('file_contents', {
+  fileId: plainBigint('file_id')
+    .primaryKey()
+    .references(() => files.id, { onDelete: 'cascade', onUpdate: 'cascade' }),
+  content: bytea('content').notNull(),
+});
 
 export const memberships = pgTable(
   "memberships",

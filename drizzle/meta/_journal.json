@@ -169,6 +169,13 @@
       "when": 1795607971577,
       "tag": "0023_timetable_entries_version_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1798457127935,
+      "tag": "0024_file_contents",
+      "breakpoints": true
     }
   ]
 }

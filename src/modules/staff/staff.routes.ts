@@ -1,5 +1,9 @@
 import { HttpError } from '../../lib/errors';
-import { Router } from 'express';
+import express, { Router } from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import multer from 'multer';
+import { IMAGE_MIME_TYPES, MAX_IMAGE_BYTES } from '../files/files.service';
+import { saveStaffPhoto } from './staff.photo';
 import { parseId } from '../../lib/bigint';
 import { created, noContent, ok } from '../../lib/respond';
 import { currentTenant, currentUser } from '../../middleware/authenticate';
@@ -72,6 +76,53 @@ staffRouter.patch('/:id', requirePermission('staff.edit'), async (req, res) => {
     }
   }
   ok(res, await staffService.updateStaff(currentTenant(req), currentUser(req), parseId(req.params.id), input));
+});
+
+// ---- profile photo: POST /api/staff/:id/photo ----
+// Body: the image as multipart/form-data (field "file") or as the raw request body (Content-Type image/jpeg|png|webp).
+// The real type is checked from the bytes; the photo is stored in the shared database and linked to the staff record.
+const photoMultipart = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_IMAGE_BYTES, files: 1, fields: 0, parts: 1 },
+}).single('file');
+const photoRaw = express.raw({ type: IMAGE_MIME_TYPES, limit: MAX_IMAGE_BYTES });
+
+function readPhotoBody(req: Request, res: Response, next: NextFunction): void {
+  if (req.is('multipart/form-data')) {
+    photoMultipart(req, res, (err: unknown) => {
+      if (err instanceof multer.MulterError) {
+        next(new HttpError(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400,
+          err.code === 'LIMIT_FILE_SIZE' ? 'Image is larger than 5 MB' : 'Send one image in the "file" field'));
+        return;
+      }
+      if (err) { next(new HttpError(400, 'Unable to read the uploaded image')); return; }
+      if (!req.file || !Buffer.isBuffer(req.file.buffer)) { next(new HttpError(400, 'No image file received')); return; }
+      req.body = req.file.buffer;
+      next();
+    });
+    return;
+  }
+  photoRaw(req, res, (err?: unknown) => {
+    if ((err as { type?: string } | undefined)?.type === 'entity.too.large') {
+      next(new HttpError(413, 'Image is larger than 5 MB'));
+      return;
+    }
+    next(err);
+  });
+}
+
+staffRouter.post('/:id/photo', requirePermission('staff.edit'), (req, _res, next) => {
+  const tenant = currentTenant(req);
+  if (!tenant.roles.includes('admin') && !tenant.roles.includes('owner')) {
+    throw new HttpError(403, 'Only administrators can change staff photos');
+  }
+  next();
+}, readPhotoBody, async (req, res) => {
+  if (!Buffer.isBuffer(req.body)) {
+    throw new HttpError(400, 'Send a JPG, PNG or WebP image');
+  }
+  const name = req.file?.originalname ?? (typeof req.query.filename === 'string' ? req.query.filename : undefined);
+  ok(res, await saveStaffPhoto(currentTenant(req), currentUser(req), parseId(req.params.id), name, req.body));
 });
 
 // Add classes + subjects to an existing teacher.
