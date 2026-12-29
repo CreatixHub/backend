@@ -7,7 +7,7 @@ import { HttpError } from '../../lib/errors';
 import { created } from '../../lib/respond';
 import { hasPermission } from '../../lib/tenant';
 import { currentTenant, currentUser } from '../../middleware/authenticate';
-import { FILE_PURPOSES, IMAGE_MIME_TYPES, MAX_IMAGE_BYTES, locateFile, saveImage } from './files.service';
+import { FILE_PURPOSES, IMAGE_MIME_TYPES, MAX_IMAGE_BYTES, locateFile, readStoredContent, saveImage } from './files.service';
 
 export const filesRouter = Router();
 
@@ -160,6 +160,15 @@ filesRouter.get('/:id/content', async (req, res, next) => {
     res.setHeader('Cache-Control', 'private, max-age=3600');
   }
   res.type(row.mimeType);
+
+  // Files stored in the shared database are served from there, so every backend instance can return them.
+  const stored = await readStoredContent(row.id);
+  if (stored) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(stored);
+    return;
+  }
+
   res.sendFile(absolute, (err) => {
     if (err && !res.headersSent) next(new HttpError(404, 'File not found'));
   });

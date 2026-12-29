@@ -4,7 +4,7 @@ import path from 'node:path';
 import { and, eq, isNull } from 'drizzle-orm';
 import { config } from '../../config';
 import { db } from '../../db';
-import { files } from '../../db/schema';
+import { fileContents, files } from '../../db/schema';
 import { HttpError } from '../../lib/errors';
 import type { TenantContext } from '../../lib/tenant';
 import type { AuthUser } from '../../middleware/authenticate';
@@ -19,7 +19,7 @@ export const IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const UPLOAD_ROOT = path.resolve(config.UPLOAD_DIR);
 
 /** Decides the real type from the first bytes, so a renamed .exe cannot pass as a photo. */
-function sniffImage(buf: Buffer): { mime: string; ext: string } | null {
+export function sniffImage(buf: Buffer): { mime: string; ext: string } | null {
   if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
     return { mime: 'image/jpeg', ext: 'jpg' };
   }
@@ -106,4 +106,13 @@ export async function locateFile(tenant: TenantContext, id: bigint) {
   const absolute = path.resolve(UPLOAD_ROOT, row.storageKey);
   if (!absolute.startsWith(UPLOAD_ROOT + path.sep)) throw new HttpError(404, 'File not found');
   return { row, absolute };
+}
+/** The bytes of a file kept in the shared database (teacher photos), or null when the file lives on disk. */
+export async function readStoredContent(fileId: bigint): Promise<Buffer | null> {
+  const [row] = await db
+    .select({ content: fileContents.content })
+    .from(fileContents)
+    .where(eq(fileContents.fileId, fileId))
+    .limit(1);
+  return row ? row.content : null;
 }
