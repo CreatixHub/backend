@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { and, eq, isNull } from 'drizzle-orm';
 import { config } from '../../config';
@@ -63,26 +62,27 @@ export async function saveImage(
     );
   }
 
-  const storageKey = `${tenant.id}/${randomUUID()}.${kind.ext}`;
-  const absolute = path.join(UPLOAD_ROOT, storageKey);
-  await mkdir(path.dirname(absolute), { recursive: true });
-  await writeFile(absolute, body);
+  // "db/" marks the bytes as stored in file_contents (the shared database) rather than on this server's disk, so
+  // every backend instance can serve the file - a student/admission photo or document uploaded from one machine
+  // (a colleague's laptop, the droplet) is visible from every other. Same approach as staff photos.
+  const storageKey = `db/${tenant.id}/${randomUUID()}.${kind.ext}`;
 
-  const [row] = await db
-    .insert(files)
-    .values({
-      tenantId: tenant.id,
-      purpose,
-      originalName: safeName(originalName),
-      mimeType: kind.mime,
-      sizeBytes: body.length,
-      storageKey,
-      uploadedBy: actor.id,
-    })
-    .returning().catch(async (error: unknown) => {
-      await unlink(absolute).catch(() => undefined);
-      throw error;
-    });
+  const row = await db.transaction(async (tx) => {
+    const [inserted] = await tx
+      .insert(files)
+      .values({
+        tenantId: tenant.id,
+        purpose,
+        originalName: safeName(originalName),
+        mimeType: kind.mime,
+        sizeBytes: body.length,
+        storageKey,
+        uploadedBy: actor.id,
+      })
+      .returning();
+    await tx.insert(fileContents).values({ fileId: inserted.id, content: body });
+    return inserted;
+  });
 
   return {
     id: row.id,
